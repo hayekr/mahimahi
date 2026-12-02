@@ -45,7 +45,7 @@ unique_ptr<AbstractPacketQueue> get_packet_queue( const string & type, const str
         return unique_ptr<AbstractPacketQueue>( new CODELPacketQueue( args ) );
     } else if ( type == "pie" ) {
         return unique_ptr<AbstractPacketQueue>( new PIEPacketQueue( args ) );
-    } else if ( type = "roundrobin" ) {
+    } else if ( type == "roundrobin" ) {
       return unique_ptr<AbstractPacketQueue> ( new PerFlowRoundRobinPacketQueue ( args ) );
     } else {
         cerr << "Unknown queue type: " << type << endl;
