@@ -6,6 +6,7 @@
 #include <compare>
 #include <cstdint>
 #include <deque>
+#include <fstream>
 #include <list>
 #include <map>
 #include <string>
@@ -16,6 +17,13 @@ class PerFlowRoundRobinPacketQueue : public AbstractPacketQueue
 {
 private:
     static constexpr unsigned int DEFAULT_BYTE_LIMIT = 100000;
+
+    /* DirectABC (paper Eq. 1): eta, Q_k and delta, and how often to report */
+    static constexpr double ETA = 0.95;
+    static constexpr double TARGET_QUEUE_BYTES = 20000;
+    static constexpr double DRAIN_MS = 30;
+    static constexpr uint64_t REPORT_INTERVAL_MS = 20;
+    static constexpr const char * REPORT_FILE = "directabc.log";
 
     struct FlowKey
     {
@@ -37,11 +45,17 @@ private:
 
     const unsigned int packet_limit_;
     const unsigned int byte_limit_;
+    const unsigned int rate_kbps_;
+    const unsigned int cross_port_;
     unsigned int queue_size_in_bytes_ { 0 };
     unsigned int queue_size_in_packets_ { 0 };
 
     std::map<FlowKey, FlowQueue> flow_queues_ {};
     std::list<FlowKey> active_flows_ {};
+
+    std::ofstream report_ {};
+    uint64_t window_start_;
+    std::map<FlowKey, unsigned int> served_bytes_ {};
 
     static unsigned int resolve_byte_limit( const std::string & args );
     static FlowKey extract_flow_key( const QueuedPacket & p );
@@ -50,6 +64,7 @@ private:
     bool good_with( const unsigned int size_in_bytes,
                     const unsigned int size_in_packets ) const;
     void drop_from_longest_flow( void );
+    void maybe_report( const uint64_t now );
 
 public:
     explicit PerFlowRoundRobinPacketQueue( const std::string & args );

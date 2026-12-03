@@ -1,7 +1,9 @@
 /* -*-mode:c++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <linux/if_ether.h>
@@ -9,9 +11,11 @@
 #include <netinet/ip.h>
 #include <netinet/tcp.h>
 #include <netinet/udp.h>
+#include <stdexcept>
 
 #include "dropping_packet_queue.hh"
 #include "per_flow_round_robin_packet_queue.hh"
+#include "timestamp.hh"
 
 using namespace std;
 
@@ -78,8 +82,67 @@ PerFlowRoundRobinPacketQueue::FlowKey PerFlowRoundRobinPacketQueue::extract_flow
 
 PerFlowRoundRobinPacketQueue::PerFlowRoundRobinPacketQueue( const string & args )
     : packet_limit_( DroppingPacketQueue::get_arg( args, "packets" ) ),
-      byte_limit_( resolve_byte_limit( args ) )
-{}
+      byte_limit_( resolve_byte_limit( args ) ),
+      rate_kbps_( DroppingPacketQueue::get_arg( args, "rate" ) ),
+      cross_port_( DroppingPacketQueue::get_arg( args, "cross_port" ) ),
+      window_start_( timestamp() )
+{
+    if ( not rate_kbps_ ) {
+        return;
+    }
+
+    if ( not cross_port_ ) {
+        throw runtime_error( "roundrobin: rate= needs cross_port=, the cross traffic's destination port" );
+    }
+
+    report_.open( REPORT_FILE );
+    if ( not report_ ) {
+        throw runtime_error( string( "roundrobin: cannot write " ) + REPORT_FILE );
+    }
+    report_ << "# utc_ms target_bps dequeue_bps queue_bytes" << endl;
+}
+
+/* DirectABC: the rate the video flow should send at so that its queue drains
+   to TARGET_QUEUE_BYTES within DRAIN_MS, for the receiver's estimator to pass
+   on to the sender. Checked on every packet, so it runs while traffic flows */
+void PerFlowRoundRobinPacketQueue::maybe_report( const uint64_t now )
+{
+    if ( not rate_kbps_ or now < window_start_ + REPORT_INTERVAL_MS ) {
+        return;
+    }
+
+    /* bytes x 8 / ms = kbit/s */
+    const double elapsed_ms = now - window_start_;
+
+    double others_kbps = 0;
+    unsigned int others = 0;
+    for ( const auto & [key, bytes] : served_bytes_ ) {
+        if ( key.dst_port == cross_port_ ) {
+            others_kbps += bytes * 8.0 / elapsed_ms;
+            others++;
+        }
+    }
+
+    unsigned int queue_bytes = 0;
+    for ( const auto & [key, flow] : flow_queues_ ) {
+        if ( key.dst_port != cross_port_ ) {
+            queue_bytes += flow.bytes;
+        }
+    }
+
+    /* r_c: round-robin serves the video whatever the other flows leave, and
+       never less than an equal share */
+    const double dequeue_kbps = max( rate_kbps_ - others_kbps,
+                                     double( rate_kbps_ ) / ( others + 1 ) );
+    const double drain_kbps = max( 0.0, ( queue_bytes - TARGET_QUEUE_BYTES ) * 8.0 / DRAIN_MS );
+    const double target_kbps = max( 0.0, ETA * dequeue_kbps - drain_kbps );
+
+    report_ << initial_timestamp() + now << " " << llround( target_kbps * 1000 ) << " "
+            << llround( dequeue_kbps * 1000 ) << " " << queue_bytes << endl;
+
+    served_bytes_.clear();
+    window_start_ = now;
+}
 
 bool PerFlowRoundRobinPacketQueue::good_with( const unsigned int size_in_bytes,
                                               const unsigned int size_in_packets ) const
@@ -131,6 +194,8 @@ void PerFlowRoundRobinPacketQueue::drop_from_longest_flow( void )
 
 void PerFlowRoundRobinPacketQueue::enqueue( QueuedPacket && p )
 {
+    maybe_report( p.arrival_time );
+
     if ( byte_limit_ > 0 && p.contents.size() > byte_limit_ ) {
         return;
     }
@@ -160,6 +225,8 @@ QueuedPacket PerFlowRoundRobinPacketQueue::dequeue( void )
 {
     assert( not empty() );
 
+    maybe_report( timestamp() );
+
     auto it = flow_queues_.find( active_flows_.front() );
     assert( it != flow_queues_.end() );
     FlowQueue & fq = it->second;
@@ -172,6 +239,10 @@ QueuedPacket PerFlowRoundRobinPacketQueue::dequeue( void )
     fq.bytes -= pkt_bytes;
     queue_size_in_bytes_ -= pkt_bytes;
     queue_size_in_packets_--;
+
+    if ( rate_kbps_ ) {
+        served_bytes_[it->first] += pkt_bytes;
+    }
 
     if ( fq.packets.empty() ) {
         active_flows_.pop_front();
@@ -214,6 +285,11 @@ string PerFlowRoundRobinPacketQueue::to_string( void ) const
         }
 
         ret += string( "packets=" ) + std::to_string( packet_limit_ );
+    }
+
+    if ( rate_kbps_ ) {
+        ret += ", directabc rate=" + std::to_string( rate_kbps_ ) +
+               "kbps cross_port=" + std::to_string( cross_port_ );
     }
 
     ret += "]";
