@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "dropping_packet_queue.hh"
+#include "timestamp.hh"
 #include "token_bucket_policer_packet_queue.hh"
 
 using namespace std;
@@ -82,8 +83,67 @@ TokenBucketPolicerPacketQueue::TokenBucketPolicerPacketQueue( const string & arg
     : rate_kbps_( get_arg_or( args, "rate", DEFAULT_RATE_KBPS ) ),
       bucket_bytes_( get_arg_or( args, "bytes", DEFAULT_BUCKET_BYTES ) ),
       idle_ms_( get_arg_or( args, "idle", DEFAULT_IDLE_MS ) ),
-      queue_bytes_( get_arg_or( args, "queue", DEFAULT_QUEUE_BYTES ) )
-{}
+      queue_bytes_( get_arg_or( args, "queue", DEFAULT_QUEUE_BYTES ) ),
+      cross_port_( DroppingPacketQueue::get_arg( args, "cross_port" ) )
+{
+    if ( not cross_port_ ) {
+        return;
+    }
+
+    report_.open( REPORT_FILE );
+    if ( not report_ ) {
+        throw runtime_error( string( "policer: cannot write " ) + REPORT_FILE );
+    }
+    report_ << "# utc_ms dequeue_bps tbo_bytes bucket_bytes" << endl;
+}
+
+/* QLDL: the policer occasionally tells the sender the rate it is giving this
+   flow and how full its bucket is, so the sender can slow down before the
+   bucket empties. Occasionally means whenever the bucket has moved by a fifth
+   of its size, which is a few times a minute, plus once at setup */
+void TokenBucketPolicerPacketQueue::maybe_report( const uint64_t now )
+{
+    if ( not cross_port_ ) {
+        return;
+    }
+
+    Bucket * video = nullptr;
+    for ( auto & [key, bucket] : buckets_ ) {
+        (void)key;
+        if ( bucket.is_video
+             and ( not video or bucket.admitted_total > video->admitted_total ) ) {
+            video = &bucket;
+        }
+    }
+
+    double tbo = video ? video->tokens : bucket_bytes_;
+
+    const double moved = tbo > last_report_tbo_ ? tbo - last_report_tbo_
+                                                : last_report_tbo_ - tbo;
+    if ( reported_once_ and moved < bucket_bytes_ * REPORT_FRACTION ) {
+        return;
+    }
+
+    /* At setup the flow has its whole bucket and the policer's full rate */
+    double dequeue_bps = static_cast<double>( rate_kbps_ ) * 1000;
+    if ( reported_once_ and video and now > report_window_start_ ) {
+        dequeue_bps = video->granted_bytes * 8000.0 / ( now - report_window_start_ );
+    } else if ( not reported_once_ ) {
+        tbo = bucket_bytes_;
+    }
+
+    report_ << initial_timestamp() + now << " " << static_cast<uint64_t>( dequeue_bps )
+            << " " << static_cast<uint64_t>( tbo ) << " " << bucket_bytes_
+            << endl;
+
+    reported_once_ = true;
+    last_report_tbo_ = tbo;
+    for ( auto & [key, bucket] : buckets_ ) {
+        (void)key;
+        bucket.granted_bytes = 0;
+    }
+    report_window_start_ = now;
+}
 
 /* A quiet flow should not keep claiming a share of the refill */
 void TokenBucketPolicerPacketQueue::forget_idle_flows( const uint64_t now )
@@ -139,6 +199,7 @@ void TokenBucketPolicerPacketQueue::refill( const uint64_t now )
             const double give = min( share, room );
             bucket->tokens += give;
             handed_out += give;
+            bucket->granted_bytes += give;
         }
 
         budget -= handed_out;
@@ -156,6 +217,7 @@ void TokenBucketPolicerPacketQueue::enqueue( QueuedPacket && p )
 
     refill( now );
     forget_idle_flows( now );
+    maybe_report( now );
 
     const FlowKey key = extract_flow_key( p );
     auto [it, inserted] = buckets_.emplace( key, Bucket {} );
@@ -163,6 +225,7 @@ void TokenBucketPolicerPacketQueue::enqueue( QueuedPacket && p )
     if ( inserted ) {
         /* A new flow starts with a full bucket, so its first burst passes */
         bucket.tokens = bucket_bytes_;
+        bucket.is_video = key.dst_port != cross_port_;
     }
     bucket.last_packet_time = now;
 
@@ -191,6 +254,7 @@ void TokenBucketPolicerPacketQueue::enqueue( QueuedPacket && p )
 
     bucket.admitted.emplace_back( std::move( p ) );
     bucket.admitted_bytes += pkt_bytes;
+    bucket.admitted_total += pkt_bytes;
 
     queue_size_in_bytes_ += pkt_bytes;
     queue_size_in_packets_++;
