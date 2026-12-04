@@ -8,6 +8,7 @@
 #include "codel_packet_queue.hh"
 #include "pie_packet_queue.hh"
 #include "per_flow_round_robin_packet_queue.hh"
+#include "token_bucket_policer_packet_queue.hh"
 #include "link_queue.hh"
 #include "packetshell.cc"
 
@@ -25,7 +26,7 @@ void usage_error( const string & program_name )
     cerr << "          --uplink-queue=QUEUE_TYPE --downlink-queue=QUEUE_TYPE" << endl;
     cerr << "          --uplink-queue-args=QUEUE_ARGS --downlink-queue-args=QUEUE_ARGS" << endl;
     cerr << endl;
-    cerr << "          QUEUE_TYPE = infinite | droptail | drophead | codel | pie | roundrobin" << endl;
+    cerr << "          QUEUE_TYPE = infinite | droptail | drophead | codel | pie | roundrobin | policer" << endl;
     cerr << "          QUEUE_ARGS = \"NAME=NUMBER[, NAME2=NUMBER2, ...]\"" << endl;
     cerr << "              (with NAME = bytes | packets | target | interval | qdelay_ref | max_burst)" << endl;
     cerr << "                  target, interval, qdelay_ref, max_burst are in milli-second" << endl << endl;
@@ -47,6 +48,8 @@ unique_ptr<AbstractPacketQueue> get_packet_queue( const string & type, const str
         return unique_ptr<AbstractPacketQueue>( new PIEPacketQueue( args ) );
     } else if ( type == "roundrobin" ) {
       return unique_ptr<AbstractPacketQueue> ( new PerFlowRoundRobinPacketQueue ( args ) );
+    } else if ( type == "policer" ) {
+      return unique_ptr<AbstractPacketQueue> ( new TokenBucketPolicerPacketQueue ( args ) );
     } else {
         cerr << "Unknown queue type: " << type << endl;
     }
