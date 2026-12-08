@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
-#include <iterator>
 #include <stdexcept>
 #include <vector>
 
@@ -42,18 +41,7 @@ TokenBucketPolicerPacketQueue::TokenBucketPolicerPacketQueue( const string & arg
 
 void TokenBucketPolicerPacketQueue::update_rate_window( const uint64_t now )
 {
-    if ( not cross_port_ ) {
-        return;
-    }
-
-    if ( not rate_window_started_ ) {
-        rate_window_started_ = true;
-        rate_window_start_ = now;
-        current_dequeue_kbps_ = rate_kbps_;
-        return;
-    }
-
-    if ( now < rate_window_start_ + RATE_WINDOW_MS ) {
+    if ( not cross_port_ or now < rate_window_start_ + RATE_WINDOW_MS ) {
         return;
     }
 
@@ -78,7 +66,7 @@ void TokenBucketPolicerPacketQueue::update_rate_window( const uint64_t now )
 /* QLDL: the policer occasionally tells the sender the rate it is giving this
    flow and how full its bucket is, so the sender can slow down before the
    bucket empties. Occasionally means whenever the bucket has moved by a fifth
-   of its size, plus once at setup or when the rate recovers at a full bucket */
+   of its size, plus once at setup or when the rate changes at a full bucket */
 void TokenBucketPolicerPacketQueue::maybe_report( const uint64_t now )
 {
     if ( not cross_port_ ) {
@@ -101,7 +89,8 @@ void TokenBucketPolicerPacketQueue::maybe_report( const uint64_t now )
     const double tbo = video->tokens;
     const double moved = std::abs( tbo - last_report_tbo_ );
     const bool full_rate_sync = ( tbo >= bucket_bytes_ - 1e-6 )
-                                and ( std::abs( current_dequeue_kbps_ - last_report_dequeue_kbps_ ) >= 1.0 );
+                                and ( std::abs( current_dequeue_kbps_ - last_report_dequeue_kbps_ )
+                                      >= rate_kbps_ * FULL_SYNC_RATE_FRACTION );
 
     if ( reported_once_ and moved < bucket_bytes_ * REPORT_FRACTION and not full_rate_sync ) {
         return;
@@ -116,14 +105,14 @@ void TokenBucketPolicerPacketQueue::maybe_report( const uint64_t now )
     last_report_dequeue_kbps_ = current_dequeue_kbps_;
 }
 
-/* Unpin flows only after a long idle period (60s in paper sec.4.3) */
+/* Unpin flows only after a long idle period (60s in paper §4.3) */
 void TokenBucketPolicerPacketQueue::forget_idle_flows( const uint64_t now )
 {
     for ( auto it = buckets_.begin(); it != buckets_.end(); ) {
         const uint64_t age = now >= it->second.last_packet_time
                              ? now - it->second.last_packet_time
                              : 0;
-        if ( age > UNPIN_IDLE_MS and it->second.admitted.empty() and not it->second.scheduled ) {
+        if ( age > UNPIN_IDLE_MS ) {
             it = buckets_.erase( it );
         } else {
             ++it;
@@ -135,12 +124,6 @@ void TokenBucketPolicerPacketQueue::forget_idle_flows( const uint64_t now )
    already-full ones cannot take */
 void TokenBucketPolicerPacketQueue::refill( const uint64_t now )
 {
-    if ( not started_ ) {
-        started_ = true;
-        last_refill_time_ = now;
-        return;
-    }
-
     if ( now <= last_refill_time_ ) {
         return;
     }
@@ -158,8 +141,7 @@ void TokenBucketPolicerPacketQueue::refill( const uint64_t now )
             const uint64_t age = now >= bucket.last_packet_time
                                  ? now - bucket.last_packet_time
                                  : 0;
-            const bool active = age <= idle_ms_;
-            if ( active and bucket.tokens < bucket_bytes_ ) {
+            if ( age <= idle_ms_ and bucket.tokens < bucket_bytes_ ) {
                 hungry.push_back( &bucket );
             }
         }
@@ -198,6 +180,9 @@ void TokenBucketPolicerPacketQueue::enqueue( QueuedPacket && p )
     refill( now );
     forget_idle_flows( now );
     update_rate_window( now );
+    /* Check before spending tokens so a bucket that just refilled to full can
+       report a recovered rate */
+    maybe_report( now );
 
     const FlowKey key = extract_flow_key( p );
     auto [it, inserted] = buckets_.emplace( key, Bucket {} );
@@ -217,30 +202,19 @@ void TokenBucketPolicerPacketQueue::enqueue( QueuedPacket && p )
         if ( inserted and pkt_bytes > bucket_bytes_ ) {
             buckets_.erase( it );
         }
-        maybe_report( now );
         return;
     }
 
     /* Should never fill; if it does the link behind us is too slow */
     if ( queue_size_in_bytes_ + pkt_bytes > queue_bytes_ ) {
-        maybe_report( now );
         return;
     }
 
     bucket.tokens -= pkt_bytes;
-
-    if ( not bucket.scheduled ) {
-        scheduled_flows_.push_back( key );
-        bucket.active_it = std::prev( scheduled_flows_.end() );
-        bucket.scheduled = true;
-    }
-
-    bucket.admitted.emplace_back( std::move( p ) );
-    bucket.admitted_bytes += pkt_bytes;
     bucket.admitted_total += pkt_bytes;
 
+    admitted_.emplace_back( std::move( p ) );
     queue_size_in_bytes_ += pkt_bytes;
-    queue_size_in_packets_++;
 
     maybe_report( now );
 }
@@ -249,34 +223,16 @@ QueuedPacket TokenBucketPolicerPacketQueue::dequeue( void )
 {
     assert( not empty() );
 
-    auto it = buckets_.find( scheduled_flows_.front() );
-    assert( it != buckets_.end() );
-    Bucket & bucket = it->second;
-    assert( not bucket.admitted.empty() );
-
-    QueuedPacket ret = std::move( bucket.admitted.front() );
-    bucket.admitted.pop_front();
-
-    const unsigned int pkt_bytes = ret.contents.size();
-    bucket.admitted_bytes -= pkt_bytes;
-    queue_size_in_bytes_ -= pkt_bytes;
-    queue_size_in_packets_--;
-
-    if ( bucket.admitted.empty() ) {
-        scheduled_flows_.pop_front();
-        bucket.scheduled = false;
-        /* Keep the bucket: its token level is the flow's state */
-    } else {
-        scheduled_flows_.splice( scheduled_flows_.end(), scheduled_flows_,
-                                 scheduled_flows_.begin() );
-    }
+    QueuedPacket ret = std::move( admitted_.front() );
+    admitted_.pop_front();
+    queue_size_in_bytes_ -= ret.contents.size();
 
     return ret;
 }
 
 bool TokenBucketPolicerPacketQueue::empty( void ) const
 {
-    return scheduled_flows_.empty();
+    return admitted_.empty();
 }
 
 unsigned int TokenBucketPolicerPacketQueue::size_bytes( void ) const
@@ -286,7 +242,7 @@ unsigned int TokenBucketPolicerPacketQueue::size_bytes( void ) const
 
 unsigned int TokenBucketPolicerPacketQueue::size_packets( void ) const
 {
-    return queue_size_in_packets_;
+    return static_cast<unsigned int>( admitted_.size() );
 }
 
 string TokenBucketPolicerPacketQueue::to_string( void ) const
