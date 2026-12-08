@@ -3,7 +3,6 @@
 #ifndef PER_FLOW_ROUND_ROBIN_PACKET_QUEUE_HH
 #define PER_FLOW_ROUND_ROBIN_PACKET_QUEUE_HH
 
-#include <compare>
 #include <cstdint>
 #include <deque>
 #include <fstream>
@@ -12,6 +11,7 @@
 #include <string>
 
 #include "abstract_packet_queue.hh"
+#include "flow_key.hh"
 
 class PerFlowRoundRobinPacketQueue : public AbstractPacketQueue
 {
@@ -25,22 +25,10 @@ private:
     static constexpr uint64_t REPORT_INTERVAL_MS = 20;
     static constexpr const char * REPORT_FILE = "directabc.log";
 
-    struct FlowKey
-    {
-        uint32_t src_ip { 0 };
-        uint32_t dst_ip { 0 };
-        uint16_t src_port { 0 };
-        uint16_t dst_port { 0 };
-        uint8_t protocol { 0 };
-
-        auto operator<=>( const FlowKey & other ) const = default;
-    };
-
     struct FlowQueue
     {
         std::deque<QueuedPacket> packets {};
         unsigned int bytes { 0 };
-        std::list<FlowKey>::iterator active_it {};
     };
 
     const unsigned int packet_limit_;
@@ -58,7 +46,6 @@ private:
     std::map<FlowKey, unsigned int> served_bytes_ {};
 
     static unsigned int resolve_byte_limit( const std::string & args );
-    static FlowKey extract_flow_key( const QueuedPacket & p );
 
     bool good( void ) const;
     bool good_with( const unsigned int size_in_bytes,
