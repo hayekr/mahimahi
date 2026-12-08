@@ -34,5 +34,5 @@ COPY . .
 RUN \
     ./autogen.sh && \
     ./configure && \
-    make -j$(nproc) && \
+    make && \
     make install

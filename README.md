@@ -29,3 +29,11 @@ Once all dependencies are met, you can install mahimahi by running:
  * `make`
  * `sudo make install`
 
+
+### Docker
+
+To build mahimahi as the Docker image `mahimahi-qldl`, run:
+ * `docker/build.sh`
+
+With the GitHub CLI (`gh`) installed and logged in, you can publish the image as a GitHub release by running:
+ * `docker/release.sh`
